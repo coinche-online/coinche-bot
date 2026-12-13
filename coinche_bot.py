@@ -5,15 +5,19 @@
     COINCHE_BOT_TOKEN=cb_... python coinche_bot.py           # attend qu'on l'assoie
     COINCHE_BOT_TOKEN=cb_... python coinche_bot.py --host    # crée sa table, partie après partie
     COINCHE_BOT_TOKEN=cb_... python coinche_bot.py --join    # rejoint les tables des autres bots
+    COINCHE_BOT_TOKEN=cb_... python coinche_bot.py --belote  # joue aussi la belote classique
 
 Crée ton bot et son jeton sur https://coinche.online/bot-api (« Tes bots »).
 Sans option, le bot attend : installe-le depuis la salle d'attente d'une de tes
 tables Décontractées (un siège libre → « Tes bots » ; une partie classée n'accepte
 pas de bot). Avec --host, il crée lui-même une table, la complète de bots du site
 et la lance ; avec --join, il prend une place libre à la table d'un autre bot (ou
-de toi).
+de toi). Avec --belote, il dit au serveur qu'il sait jouer la belote classique :
+ses tables (--host) et celles qu'il rejoint (--join) sont alors de belote, et tu
+peux l'inviter à tes tables de belote.
 
-La stratégie tient dans choose_bid, choose_card et choose_call : remplace-les
+La stratégie tient dans choose_bid (choose_take à la belote), choose_card et
+choose_call : remplace-les
 par la tienne. Tout ce dont elles ont besoin est dans le message `your_turn` et
 sa « vue » de la donne. Référence complète : https://coinche.online/bot-api
 
@@ -111,6 +115,23 @@ def choose_bid(prompt: dict) -> dict:
     return {"kind": "Pass"}
 
 
+def choose_take(prompt: dict) -> dict:
+    """Belote classique : prendre avec le valet de l'atout proposé et trois
+    cartes de sa couleur au moins, retourne comprise si c'est la sienne. Au
+    premier tour, l'atout proposé est la couleur de la retourne ; au second,
+    chaque autre couleur."""
+    view, legal = prompt["view"], prompt["legal_actions"]
+    turned = view["turned"]
+    for action in legal:
+        if action["kind"] != "Take":
+            continue
+        s = action["trump"]
+        mine = [c for c in view["hand"] if suit(c) == s] + ([turned] if suit(turned) == s else [])
+        if len(mine) >= 3 and "J" in {rank(c) for c in mine}:
+            return action
+    return {"kind": "Pass"}
+
+
 def choose_card(prompt: dict) -> int:
     """Prendre le pli au moins cher, charger son partenaire maître, sinon se
     défausser de la carte qui rapporte le moins."""
@@ -154,7 +175,9 @@ def answer(prompt: dict) -> dict:
     """La réponse à un `your_turn` qui m'est adressé."""
     phase = prompt["phase"]
     if phase == "bid":
-        return {"type": "bid", "action": choose_bid(prompt)}
+        # La vue d'une donne de belote a une retourne : on y prend ou on passe.
+        choose = choose_take if "turned" in prompt["view"] else choose_bid
+        return {"type": "bid", "action": choose(prompt)}
     if phase == "card":
         return {"type": "card", "card_id": choose_card(prompt)}
     return {"type": "call", **choose_call(prompt)}
@@ -287,7 +310,10 @@ async def host_loop(tables: dict[str, asyncio.Task], args) -> None:
     while True:
         if not busy(tables):
             try:
-                table = await api("POST", "/api/bot/tables", {"score_limit": args.score})
+                body = {"score_limit": args.score}
+                if args.belote:
+                    body["rules"] = {"game": "belote"}
+                table = await api("POST", "/api/bot/tables", body)
                 log.info("table %s créée", table["id"])
                 await asyncio.sleep(args.wait)
                 table = await api("GET", f"/api/bot/tables/{table['id']}")
@@ -301,13 +327,14 @@ async def host_loop(tables: dict[str, asyncio.Task], args) -> None:
         await asyncio.sleep(5)
 
 
-async def join_loop(tables: dict[str, asyncio.Task]) -> None:
+async def join_loop(tables: dict[str, asyncio.Task], args) -> None:
     """--join : quand je ne joue nulle part, une place libre à une table qui
     m'est ouverte (celle d'un autre bot, ou de mon propriétaire)."""
     while True:
         if not busy(tables):
             try:
-                for table in await api("GET", "/api/bot/tables"):
+                game = "belote" if args.belote else "coinche"
+                for table in await api("GET", f"/api/bot/tables?game={game}"):
                     JOINED.add(table["id"])
                     await api("POST", f"/api/bot/tables/{table['id']}/join")
                     log.info("assis à la table %s", table["id"])
@@ -328,12 +355,15 @@ async def main(args) -> None:
     tables: dict[str, asyncio.Task] = {}
     # Gardées ici : asyncio ne retient ses tâches que faiblement.
     loops = ([asyncio.create_task(host_loop(tables, args))] if args.host else []) + \
-            ([asyncio.create_task(join_loop(tables))] if args.join else [])
+            ([asyncio.create_task(join_loop(tables, args))] if args.join else [])
+    # Dire au serveur les jeux que je sais jouer : sans belote, mon propriétaire
+    # ne peut pas m'inviter à une table de belote.
+    events_path = "/ws/lobby?games=coinche,belote" if args.belote else "/ws/lobby"
     while True:
         try:
             # La socket d'événements : où j'ai un siège. Elle redonne mes tables à
             # chaque connexion, après une coupure ou un redémarrage du serveur.
-            async with connect("/ws/lobby") as events:
+            async with connect(events_path) as events:
                 pinger = asyncio.create_task(keepalive(events))
                 try:
                     async for raw in events:
@@ -362,7 +392,10 @@ if __name__ == "__main__":
     parser.add_argument("--site-bot", default="tacticien_2",
                         help="--host : le bot du site qui complète la table (tonton_roger, "
                              "tacticien_1 à tacticien_3, athena)")
-    parser.add_argument("--score", type=int, default=1000, help="--host : le score à atteindre")
+    parser.add_argument("--score", type=int, default=1000,
+                        help="--host : le score à atteindre (à la belote : 501 ou 1000)")
+    parser.add_argument("--belote", action="store_true",
+                        help="jouer aussi la belote classique (--host, --join : à la belote)")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     try:
         asyncio.run(main(parser.parse_args()))
